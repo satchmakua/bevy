@@ -210,14 +210,14 @@ impl AssetServer {
         }
         fn failed_sender<A: Asset>(
             world: &mut World,
-            index: AssetIndex,
+            id: UntypedAssetId,
             path: AssetPath<'static>,
             error: AssetLoadError,
         ) {
             world
                 .resource_mut::<Messages<AssetLoadFailedEvent<A>>>()
                 .write(AssetLoadFailedEvent {
-                    id: index.into(),
+                    id: id.typed_debug_checked(),
                     path,
                     error,
                 });
@@ -375,9 +375,15 @@ impl AssetServer {
         let path = path.into().into_owned();
         if let Err(err) = validate_path(&path, override_unapproved, self.data.unapproved_path_mode)
         {
-            // Log whatever we get, and then return a default handle.
+            // Log whatever we get, report the failure, and then return a default handle.
             error!("{err}");
-            return UntypedHandle::default_for_type(type_id);
+            let handle = UntypedHandle::default_for_type(type_id);
+            self.send_asset_event(InternalAssetEvent::Rejected {
+                id: handle.id(),
+                path,
+                error: err,
+            });
+            return handle;
         }
 
         let mut infos = self.write_infos();
@@ -448,9 +454,15 @@ impl AssetServer {
         let path = path.into().into_owned();
         if let Err(err) = validate_path(&path, override_unapproved, self.data.unapproved_path_mode)
         {
-            // Log whatever we get, and then return a default handle.
+            // Log whatever we get, report the failure, and then return a default handle.
             error!("{err}");
-            return Handle::default();
+            let handle = Handle::<LoadedUntypedAsset>::default();
+            self.send_asset_event(InternalAssetEvent::Rejected {
+                id: handle.id().untyped(),
+                path,
+                error: err,
+            });
+            return handle;
         }
 
         let untyped_source = AssetSourceId::Name(match path.source() {
@@ -1938,7 +1950,21 @@ pub fn handle_internal_asset_events(world: &mut World) {
                         .dependency_failed_event_sender
                         .get(&index.type_id)
                         .expect("Asset failed event sender should exist");
-                    sender(world, index.index, path, error);
+                    sender(world, index.into(), path, error);
+                }
+                InternalAssetEvent::Rejected { id, path, error } => {
+                    // Send untyped failure event
+                    untyped_failures.push(UntypedAssetLoadFailedEvent {
+                        id,
+                        path: path.clone(),
+                        error: error.clone(),
+                    });
+
+                    // Send typed failure event. The type may not be a registered asset, since no
+                    // handle was created for it.
+                    if let Some(sender) = infos.dependency_failed_event_sender.get(&id.type_id()) {
+                        sender(world, id, path, error);
+                    }
                 }
             }
         }
@@ -2110,6 +2136,13 @@ pub(crate) enum InternalAssetEvent {
     },
     Failed {
         index: ErasedAssetIndex,
+        path: AssetPath<'static>,
+        error: AssetLoadError,
+    },
+    /// The load was refused before it started, so no asset index was allocated for it. `id` is
+    /// the id of the default handle that was returned to the caller.
+    Rejected {
+        id: UntypedAssetId,
         path: AssetPath<'static>,
         error: AssetLoadError,
     },

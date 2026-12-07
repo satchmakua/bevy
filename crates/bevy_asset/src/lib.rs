@@ -741,8 +741,8 @@ mod tests {
         loader::{AssetLoader, LoadContext},
         Asset, AssetApp, AssetEvent, AssetId, AssetLoadError, AssetLoadFailedEvent, AssetPath,
         AssetPlugin, AssetServer, Assets, InvalidGenerationError, LoadState, LoadedAsset,
-        LoadedUntypedAsset, UnapprovedPathMode, UntypedHandle, VisitAssetDependencies,
-        WriteDefaultMetaError,
+        LoadedUntypedAsset, UnapprovedPathMode, UntypedAssetLoadFailedEvent, UntypedHandle,
+        VisitAssetDependencies, WriteDefaultMetaError,
     };
     use alloc::{
         boxed::Box,
@@ -2238,6 +2238,46 @@ mod tests {
     }
 
     #[test]
+    fn unapproved_path_deny_emits_load_failed_events() {
+        let mut app = unapproved_path_setup(UnapprovedPathMode::Deny);
+
+        let asset_server = app.world().resource::<AssetServer>().clone();
+        let handle = asset_server.load::<CoolText>("../a.cool.ron");
+        assert_eq!(handle, Handle::default());
+
+        app.update();
+
+        let events = collect_asset_load_failed_events::<CoolText>(app.world_mut());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, handle.id());
+        assert_eq!(events[0].path, AssetPath::from("../a.cool.ron"));
+        assert_matches!(&events[0].error, AssetLoadError::UnapprovedPath(_));
+
+        let untyped_events = collect_untyped_asset_load_failed_events(app.world_mut());
+        assert_eq!(untyped_events.len(), 1);
+        assert_eq!(untyped_events[0].id, handle.id().untyped());
+        assert_eq!(untyped_events[0].path, AssetPath::from("../a.cool.ron"));
+        assert_matches!(&untyped_events[0].error, AssetLoadError::UnapprovedPath(_));
+    }
+
+    #[test]
+    fn unapproved_path_deny_emits_load_failed_event_for_untyped_load() {
+        let mut app = unapproved_path_setup(UnapprovedPathMode::Deny);
+
+        let asset_server = app.world().resource::<AssetServer>().clone();
+        let handle = asset_server.load_builder().load_untyped("../a.cool.ron");
+        assert_eq!(handle, Handle::default());
+
+        app.update();
+
+        let untyped_events = collect_untyped_asset_load_failed_events(app.world_mut());
+        assert_eq!(untyped_events.len(), 1);
+        assert_eq!(untyped_events[0].id, handle.id().untyped());
+        assert_eq!(untyped_events[0].path, AssetPath::from("../a.cool.ron"));
+        assert_matches!(&untyped_events[0].error, AssetLoadError::UnapprovedPath(_));
+    }
+
+    #[test]
     fn unapproved_path_deny_loads_with_override() {
         let mut app = unapproved_path_setup(UnapprovedPathMode::Deny);
 
@@ -2634,6 +2674,15 @@ mod tests {
     ) -> Vec<AssetLoadFailedEvent<A>> {
         world
             .resource_mut::<Messages<AssetLoadFailedEvent<A>>>()
+            .drain()
+            .collect()
+    }
+
+    fn collect_untyped_asset_load_failed_events(
+        world: &mut World,
+    ) -> Vec<UntypedAssetLoadFailedEvent> {
+        world
+            .resource_mut::<Messages<UntypedAssetLoadFailedEvent>>()
             .drain()
             .collect()
     }
