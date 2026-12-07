@@ -147,6 +147,14 @@ pub fn ktx2_buffer_to_image(
                     let mut rgba = vec![255u8; width as usize * height as usize * 4];
                     for (level, level_data) in levels.iter().enumerate() {
                         let n_pixels = (width as usize >> level).max(1) * (height as usize >> level).max(1);
+                        let required_bytes =
+                            n_pixels * 3 * layer_count as usize * face_count as usize;
+                        if level_data.len() < required_bytes {
+                            return Err(TextureError::InvalidData(format!(
+                                "Mip level {level} has {} bytes, but its size needs {required_bytes}",
+                                level_data.len(),
+                            )));
+                        }
 
                         let mut offset = 0;
                         for _layer in 0..layer_count {
@@ -191,6 +199,14 @@ pub fn ktx2_buffer_to_image(
                             level_height.div_ceil(block_height_pixels) .max(1),
                         );
                         let level_bytes = (num_blocks_x * num_blocks_y * block_bytes) as usize;
+                        let required_bytes =
+                            level_bytes * layer_count as usize * face_count as usize;
+                        if level_data.len() < required_bytes {
+                            return Err(TextureError::InvalidData(format!(
+                                "Mip level {level} has {} bytes, but its size needs {required_bytes}",
+                                level_data.len(),
+                            )));
+                        }
 
                         let mut offset = 0;
                         for _layer in 0..layer_count {
@@ -1556,9 +1572,83 @@ pub fn ktx2_format_to_texture_format(
 
 #[cfg(test)]
 mod tests {
-    use crate::CompressedImageFormats;
+    use crate::{CompressedImageFormats, TextureError};
+    use ktx2::{
+        dfd::{Basic, Block},
+        Format, Header, Index, LevelIndex,
+    };
 
     use super::ktx2_buffer_to_image;
+
+    /// Builds a 4x4 KTX2 file with one mip level and no supercompression.
+    fn ktx2_with_level(format: Option<Format>, dfd: Basic, level_data: &[u8]) -> Vec<u8> {
+        let dfd_block = Block::Basic(dfd).to_vec();
+        let dfd_byte_offset = (Header::LENGTH + LevelIndex::LENGTH) as u32;
+        // The descriptor section starts with its own total length.
+        let dfd_byte_length = 4 + dfd_block.len() as u32;
+        let header = Header {
+            format,
+            type_size: 1,
+            pixel_width: 4,
+            pixel_height: 4,
+            pixel_depth: 0,
+            layer_count: 0,
+            face_count: 1,
+            level_count: 1,
+            supercompression_scheme: None,
+            index: Index {
+                dfd_byte_offset,
+                dfd_byte_length,
+                kvd_byte_offset: 0,
+                kvd_byte_length: 0,
+                sgd_byte_offset: 0,
+                sgd_byte_length: 0,
+            },
+        };
+        let level_index = LevelIndex {
+            byte_offset: (dfd_byte_offset + dfd_byte_length) as u64,
+            byte_length: level_data.len() as u64,
+            uncompressed_byte_length: level_data.len() as u64,
+        };
+
+        let mut buffer = header.as_bytes().to_vec();
+        buffer.extend(level_index.as_bytes());
+        buffer.extend(dfd_byte_length.to_le_bytes());
+        buffer.extend(dfd_block);
+        buffer.extend(level_data);
+        buffer
+    }
+
+    #[test]
+    fn rgb8_level_converts_to_rgba8() {
+        let (dfd, _) = Basic::from_format(Format::R8G8B8_UNORM).unwrap();
+        let buffer = ktx2_with_level(Some(Format::R8G8B8_UNORM), dfd, &[7; 4 * 4 * 3]);
+
+        let image = ktx2_buffer_to_image(&buffer, CompressedImageFormats::empty(), false).unwrap();
+        assert_eq!(image.data.unwrap().len(), 4 * 4 * 4);
+    }
+
+    #[test]
+    fn rgb8_level_with_too_few_bytes_is_an_error() {
+        let (dfd, _) = Basic::from_format(Format::R8G8B8_UNORM).unwrap();
+        // A 4x4 RGB8 level needs 48 bytes.
+        let buffer = ktx2_with_level(Some(Format::R8G8B8_UNORM), dfd, &[7; 12]);
+
+        let result = ktx2_buffer_to_image(&buffer, CompressedImageFormats::empty(), false);
+        assert!(matches!(result, Err(TextureError::InvalidData(_))));
+    }
+
+    #[cfg(feature = "basis-universal")]
+    #[test]
+    fn uastc_level_with_too_few_bytes_is_an_error() {
+        let (mut dfd, _) = Basic::from_format(Format::R8G8B8_UNORM).unwrap();
+        dfd.color_model = Some(ktx2::ColorModel::UASTC);
+        // A 4x4 UASTC level is one 16-byte block.
+        let buffer = ktx2_with_level(None, dfd, &[0; 8]);
+
+        let result = ktx2_buffer_to_image(&buffer, CompressedImageFormats::BC, false);
+        assert!(matches!(result, Err(TextureError::InvalidData(_))));
+    }
 
     #[test]
     fn test_ktx_levels() {
